@@ -4,6 +4,7 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 
+#include "PressureTrend.h"
 #include "Settings.h"
 
 // For the city chosen on the settings page; timezone=auto also tells the clock its UTC offset (summer time included).
@@ -12,8 +13,9 @@ static String weatherUrl()
   return "http://api.open-meteo.com/v1/forecast?latitude=" + String(settings::lat(), 4) +
          "&longitude=" + String(settings::lon(), 4) +
          "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code,is_day,pressure_msl"
-         "&hourly=pressure_msl&past_hours=4&forecast_hours=1"  // 4 hours ago to this hour: 3 hours ago lies between two
-         "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=4";
+         "&minutely_15=pressure_msl&past_minutely_15=13&forecast_minutely_15=1"  // every 15 min, 3 h 15 min back to now
+         "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=4"
+         "&timeformat=unixtime";  // real instants: no repeated or missing local hour when summer time starts or ends
 }  // always °C and km/h: Weather_Get converts, so the screen can switch units without a new fetch
 #define REFRESH_MS (20 * 60 * 1000UL)
 #define RETRY_MS (60 * 1000UL)
@@ -88,12 +90,12 @@ static int arrayAfter(const String &body, const char *section, const char *key, 
   return n;
 }
 
-static int weekdayOf(const String &date)  // "2026-11-19"
+// Weekday (0 = Sunday) of a daily entry: its time is the local midnight as unix seconds; 1970-01-01 was a Thursday.
+static int weekdayOf(int64_t t, int32_t utc_off)
 {
-  int y = date.substring(0, 4).toInt(), m = date.substring(5, 7).toInt(), d = date.substring(8, 10).toInt();
-  static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
-  if (m < 3) y--;
-  return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+  int64_t days = (t + utc_off) / 86400;
+  if ((t + utc_off) % 86400 < 0) days--;
+  return (int)(((days + 4) % 7 + 7) % 7);
 }
 
 static bool fetch()
@@ -114,7 +116,8 @@ static bool fetch()
   Raw r;
   float v;
   int k = body.indexOf("\"utc_offset_seconds\":");
-  if (k >= 0) settings::setUtcOffset(body.substring(k + 21).toInt());
+  int32_t utc_off = k >= 0 ? body.substring(k + 21).toInt() : 0;
+  if (k >= 0) settings::setUtcOffset(utc_off);
   const char *cur = "\"current\":{";
   if (!numberAfter(body, cur, "\"temperature_2m\":", v)) return false;
   r.temp = v;
@@ -125,21 +128,28 @@ static bool fetch()
   if (numberAfter(body, cur, "\"is_day\":", v)) w.day = v > 0.5f;
   if (numberAfter(body, cur, "\"pressure_msl\":", v) && v > 800) {
     w.pressure = v;
-    // Trend: now against exactly 3 hours ago. The hourly values run from 4 hours before this hour to this hour
-    // (H-4 .. H), and the current reading is at H:mm, so 3 hours ago is between the 2nd and 3rd value, mm/60 along.
-    // Bands as in marine forecasts: under 1.5 hPa in 3 hours is steady, 1.5 to 3.5 rising or falling, more is fast.
-    String hours[5], times[5];
-    const char *hourly = "\"hourly\":{";
-    int n = arrayAfter(body, hourly, "\"pressure_msl\":", hours, 5);
-    int nt = arrayAfter(body, hourly, "\"time\":", times, 5);
-    int c = body.indexOf(cur), ct = c < 0 ? -1 : body.indexOf("\"time\":\"", c);
-    String now_t = ct < 0 ? "" : body.substring(ct + 8, ct + 24);  // "2026-12-06T20:45"
-    if (n == 5 && nt == 5 && hours[1] != "null" && hours[2] != "null" && now_t.length() == 16 &&
-        times[4].startsWith(now_t.substring(0, 13))) {  // the last hourly value is this hour
-      float f = now_t.substring(14, 16).toInt() / 60.0f;
-      float ago = hours[1].toFloat() + (hours[2].toFloat() - hours[1].toFloat()) * f;
-      float d = v - ago;
-      w.trend = d >= 3.5f ? 2 : d >= 1.5f ? 1 : d <= -3.5f ? -2 : d <= -1.5f ? -1 : 0;
+    // The trend comes from the 15-minute pressure values (PressureTrend.h): the change over the last 3 hours, by their
+    // own timestamps, none later than the current reading.
+    String vals[16], times[16];
+    const char *q = "\"minutely_15\":{";
+    int n = arrayAfter(body, q, "\"pressure_msl\":", vals, 16);
+    int nt = arrayAfter(body, q, "\"time\":", times, 16);
+    int c = body.indexOf(cur), ct = c < 0 ? -1 : body.indexOf("\"time\":", c);
+    if (ct >= 0) {
+      int64_t now = atoll(body.c_str() + ct + 7);  // the current reading's time
+      ptrend::Sample smp[16];
+      int m = 0;
+      for (int i = 0; i < n && i < nt; i++) {
+        if (vals[i] == "null" || !vals[i].length()) continue;
+        smp[m++] = { (int64_t)atoll(times[i].c_str()), vals[i].toFloat() };
+      }
+      ptrend::Result t = ptrend::analyze(smp, m, now);
+      if (t.valid) {
+        w.trend = t.arrow;
+        w.tendency = (int8_t)t.pattern;
+        Serial.printf("pressure: %+.1f hPa in 3 h, %.2f hPa/h now (fit %.2f, %.2f hPa/h2), %s (WMO %d)\n", t.change,
+                      t.rate_recent, t.rate_fit, t.accel, ptrend::patternName(t.pattern), ptrend::wmoCode(t));
+      }
     }
   }
 
@@ -151,7 +161,7 @@ static bool fetch()
   int n_min = arrayAfter(body, daily, "\"temperature_2m_min\":", mins, 4);
   int n_rain = arrayAfter(body, daily, "\"precipitation_probability_max\":", rains, 4);
   for (int i = 1; i < n && i <= 3; i++) {  // tomorrow and the two days after
-    w.next[i - 1].weekday = weekdayOf(dates[i]);
+    w.next[i - 1].weekday = weekdayOf(atoll(dates[i].c_str()), utc_off);
     r.t_max[i - 1] = maxes[i].toFloat();
     w.next[i - 1].t_max = lroundf(r.t_max[i - 1]);
     if (i < n_min) r.t_min[i - 1] = mins[i].toFloat(), w.next[i - 1].t_min = lroundf(r.t_min[i - 1]);

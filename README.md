@@ -86,16 +86,16 @@ The other pages, shown here in the VFD look:
 | ![Timer](media/timer.gif) | **Timer.** Add or remove 1, 5 or 10 minutes by touch, up to 99; it rings at the end. |
 | ![Study](media/study.gif) | **Focus timer.** Pomodoro rounds in a little study room. |
 
-**The pressure arrow** on the weather page compares the sea-level pressure now with exactly 3 hours ago, in the bands
-marine forecasts use:
+**The pressure arrow** on the weather page shows how the sea-level pressure changed over the last 3 hours (Open-Meteo's
+15-minute values, by their timestamps), in the bands Davis weather stations use:
 
 | Arrow | Change in 3 hours | What it usually means |
 |---|---|---|
-| ↑ arrow | rising 1.5 to 3.5 hPa | fair weather on the way |
-| ⇈ double chevron up | rising more than 3.5 hPa | clearing fast, often wind |
-| → arrow (dimmed) | less than 1.5 hPa either way | no change soon |
-| ↓ arrow | falling 1.5 to 3.5 hPa | clouds or rain on the way |
-| ⇊ double chevron down | falling more than 3.5 hPa | a storm or a big change coming |
+| ↑ arrow | rising 0.02 to 0.06 inHg (0.7 to 2 hPa) | fair weather on the way |
+| ⇈ double chevron up | rising 0.06 inHg (2 hPa) or more | clearing fast, often wind |
+| → arrow (dimmed) | less than 0.02 inHg (0.7 hPa) either way | no change soon |
+| ↓ arrow | falling 0.02 to 0.06 inHg (0.7 to 2 hPa) | clouds or rain on the way |
+| ⇊ double chevron down | falling 0.06 inHg (2 hPa) or more | a storm or a big change coming |
 
 Pixel scenes, to leave running:
 
