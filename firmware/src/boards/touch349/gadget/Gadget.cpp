@@ -608,17 +608,29 @@ static void sun(int cx, int cy, int rad, uint32_t t)
   }
 }
 
+// Stars hold still; a few glint softly at a time. Each of GLINT_LANES lanes picks a random star once per GLINT_CYCLE_MS
+// and lifts it for a second (dim, lit, lit, dim), the lanes staggered so the glints come one after another.
+#define GLINT_LANES 6
+#define GLINT_CYCLE_MS 4800
+#define SHOOTING_STAR_MS 45000
+
 static void stars(uint32_t t, int n)
 {
   for (int i = 0; i < n; i++) {
     uint32_t h = hash32(i + 1);
-    int c = h % SKY_C, r = (h >> 8) % SKY_R;
-    uint32_t tw = (t / 400 + (h >> 16)) % 9;
-    if (tw < 7) put(c, r, tw == 0 ? LIT : (i % 3 ? GHOST : DIM));
+    put(h % SKY_C, (h >> 8) % SKY_R, i % 3 ? GHOST : DIM);
   }
-  uint32_t ph = t % 11000;  // a shooting star every 11 s
+  for (int lane = 0; lane < GLINT_LANES; lane++) {
+    uint32_t tt = t + lane * (GLINT_CYCLE_MS / GLINT_LANES) + lane * 997;
+    uint32_t ph = tt % GLINT_CYCLE_MS, step = ph / 250;
+    if (step >= 4) continue;
+    int i = hash32((tt / GLINT_CYCLE_MS) * 53 + lane * 7 + 3) % n;
+    uint32_t h = hash32(i + 1);
+    put(h % SKY_C, (h >> 8) % SKY_R, step == 1 || step == 2 ? LIT : DIM);
+  }
+  uint32_t ph = t % SHOOTING_STAR_MS;  // a shooting star now and then
   if (ph < 700) {
-    uint32_t h = hash32(t / 11000);
+    uint32_t h = hash32(t / SHOOTING_STAR_MS);
     float p = ph / 700.0f;
     int c0 = 10 + h % 50, r0 = 2 + (h >> 8) % 6;
     for (int k = 0; k < 6; k++) {
