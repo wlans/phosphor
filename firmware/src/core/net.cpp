@@ -24,6 +24,7 @@
 #include <Update.h>
 #include <Preferences.h>
 #include <esp_mac.h>
+#include <esp_sntp.h>
 #include "net.h"
 #include "Board.h"
 #include "Assets.h"
@@ -43,13 +44,18 @@
 #endif
 
 #define TZ_ISTANBUL "<+03>-3"
-#define TIME_RESYNC_MS (6UL * 3600 * 1000)
 #define WIFI_RETRY_MS 30000
 
 static WebServer server(80);
 static Preferences prefs;
 static bool services_started = false;
-static uint32_t time_synced_ms = 0;
+// Set by the SNTP callback each time a real NTP answer sets the clock (about hourly); the loop then copies it into the
+// RTC. The year check alone is not enough: after a software restart the ESP32 keeps its old system time, so it looks
+// valid before any NTP answer has come in.
+static volatile bool ntp_fresh = false;
+static bool ntp_ok = false;          // at least one NTP answer since boot
+static bool rtc_rewrite = false;     // time zone changed: write the local time into the RTC at the next chance
+static int32_t rtc_drift_s = 0;      // how far the RTC was off at the last sync (+ = fast)
 static uint32_t last_retry_ms = 0;
 
 static bool ota_authorized = false;
@@ -154,13 +160,13 @@ static void sendStatus()
            "{\"name\":\"%s\",\"fw\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"mode\":\"%s\","
            "\"temp_c\":%.2f,\"humidity\":%.1f,\"battery_v\":%.2f,\"uptime_s\":%lu,"
            "\"heap_free\":%u,\"psram_free\":%u,\"update\":\"%s\",\"update_heap\":[%u,%u],\"update_code\":%d,"
-           "\"model\":\"%s\",\"width\":%d,\"height\":%d,\"format\":\"%s\",\"speaker\":%s,\"volume\":%d,\"inverted\":%s,\"display\":%d,\"brightness\":%d,\"dim\":%d,\"reset\":\"%s\",\"board_rev\":\"%s\"%s}",
+           "\"model\":\"%s\",\"width\":%d,\"height\":%d,\"format\":\"%s\",\"speaker\":%s,\"volume\":%d,\"inverted\":%s,\"display\":%d,\"brightness\":%d,\"dim\":%d,\"reset\":\"%s\",\"board_rev\":\"%s\",\"ntp\":%s,\"rtc_drift_s\":%ld%s}",
            state.name.c_str(), FW_VERSION, Net_Ip().c_str(), Net_Rssi(), mode,
            isnan(state.temp_c) ? 0.0 : state.temp_c, isnan(state.humi) ? 0.0 : state.humi, state.batt_v,
            (unsigned long)(millis() / 1000), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), UpdateCheck_Newer(), (unsigned)uh0, (unsigned)uh1, UpdateCheck_Code(),
            board().model(), board().width(), board().height(), board().frameFormat(),
            Audio_Ready() ? "true" : "false", Audio_Volume(), state.inverted ? "true" : "false", board().displayOn(), board().brightness(), board().dimLevel(),
-           Watchdog_ResetReason(), board().boardRevision(), knock);
+           Watchdog_ResetReason(), board().boardRevision(), ntp_ok ? "true" : "false", (long)rtc_drift_s, knock);
   server.send(200, "application/json", json);
 }
 
@@ -438,6 +444,8 @@ static void startServices()
   MDNS.begin(state.name.c_str());
   MDNS.addService("http", "tcp", 80);
   MDNS.addServiceTxt("http", "tcp", "device", "phosphor");
+  sntp_set_time_sync_notification_cb([](struct timeval *) { ntp_fresh = true; });
+  sntp_set_sync_interval(3600000);  // ask NTP hourly (the core default is 3 h), so the RTC is corrected hourly
   configTzTime(prefs.getString("tz", TZ_ISTANBUL).c_str(), "pool.ntp.org", "time.google.com");
   setupRoutes();
   server.begin();
@@ -445,19 +453,31 @@ static void startServices()
   Serial.printf("Online: http://%s.local  (%s)\n", state.name.c_str(), Net_Ip().c_str());
 }
 
-// Copies NTP time into the RTC so the clock stays right offline.
+// Copies NTP time into the RTC so the clock stays right offline: after each NTP answer (hourly),
+// and again after a time zone change. Logs how far the RTC had drifted.
 static void syncTime()
 {
-  if (time_synced_ms && millis() - time_synced_ms < TIME_RESYNC_MS) {
+  if (ntp_fresh) {
+    ntp_fresh = false;
+    ntp_ok = true;
+    rtc_rewrite = true;
+  }
+  if (!ntp_ok || !rtc_rewrite) {
     return;
   }
   struct tm t;
   if (!getLocalTime(&t, 0) || t.tm_year < 124) {
     return;
   }
+  DateTime r = board().now();
+  struct tm rt = {};
+  rt.tm_year = r.year - 1900; rt.tm_mon = r.month - 1; rt.tm_mday = r.day;
+  rt.tm_hour = r.hour; rt.tm_min = r.minute; rt.tm_sec = r.second; rt.tm_isdst = t.tm_isdst;
+  struct tm lt = t;
+  rtc_drift_s = (int32_t)difftime(mktime(&rt), mktime(&lt));
   board().setTime({ t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec });
-  time_synced_ms = millis() | 1;
-  Serial.printf("RTC synced from NTP: %02d:%02d:%02d\n", t.tm_hour, t.tm_min, t.tm_sec);
+  rtc_rewrite = false;
+  Serial.printf("RTC synced from NTP: %02d:%02d:%02d (was %+ld s off)\n", t.tm_hour, t.tm_min, t.tm_sec, (long)rtc_drift_s);
 }
 
 void Net_Begin(bool force_portal)
@@ -560,6 +580,6 @@ void Net_SetTimezone(const char *posix_tz)
   if (prefs.getString("tz", "") != posix_tz) prefs.putString("tz", posix_tz);
   setenv("TZ", posix_tz, 1);
   tzset();
-  time_synced_ms = 0;  // copy the local time into the RTC again
+  rtc_rewrite = true;  // copy the new local time into the RTC (once NTP has answered)
   Serial.printf("time zone: %s\n", posix_tz);
 }
