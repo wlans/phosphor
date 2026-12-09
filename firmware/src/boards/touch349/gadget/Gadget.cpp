@@ -124,7 +124,7 @@ struct Hint {
   const char *en, *tr;  // same wording as the Settings > Help pages
 };
 static const Hint HINTS[] = {
-  { Mode::Clock, "TAP THE BELL: ALARM ON/OFF", "ZİLE DOKUN: ALARM AÇ/KAPA" },
+  { Mode::Clock, "HOLD THE BELL: ALARM ON/OFF", "ZİLİ BASILI TUT: ALARM AÇ/KAPA" },
   { Mode::Radio, "TAP: PLAY / STOP", "DOKUN: ÇAL / DURDUR" },
   { Mode::Weather, "SWIPE LEFT/RIGHT: NEXT PAGE", "SAĞA/SOLA KAYDIR: SAYFA" },
   { Mode::Timer, "TAP: START / PAUSE", "DOKUN: BAŞLAT / DURAKLAT" },
@@ -608,17 +608,29 @@ static void sun(int cx, int cy, int rad, uint32_t t)
   }
 }
 
+// Stars hold still; a few glint softly at a time. Each of GLINT_LANES lanes picks a random star once per GLINT_CYCLE_MS
+// and lifts it for a second (dim, lit, lit, dim), the lanes staggered so the glints come one after another.
+#define GLINT_LANES 6
+#define GLINT_CYCLE_MS 4800
+#define SHOOTING_STAR_MS 45000
+
 static void stars(uint32_t t, int n)
 {
   for (int i = 0; i < n; i++) {
     uint32_t h = hash32(i + 1);
-    int c = h % SKY_C, r = (h >> 8) % SKY_R;
-    uint32_t tw = (t / 400 + (h >> 16)) % 9;
-    if (tw < 7) put(c, r, tw == 0 ? LIT : (i % 3 ? GHOST : DIM));
+    put(h % SKY_C, (h >> 8) % SKY_R, i % 3 ? GHOST : DIM);
   }
-  uint32_t ph = t % 11000;  // a shooting star every 11 s
+  for (int lane = 0; lane < GLINT_LANES; lane++) {
+    uint32_t tt = t + lane * (GLINT_CYCLE_MS / GLINT_LANES) + lane * 997;
+    uint32_t ph = tt % GLINT_CYCLE_MS, step = ph / 250;
+    if (step >= 4) continue;
+    int i = hash32((tt / GLINT_CYCLE_MS) * 53 + lane * 7 + 3) % n;
+    uint32_t h = hash32(i + 1);
+    put(h % SKY_C, (h >> 8) % SKY_R, step == 1 || step == 2 ? LIT : DIM);
+  }
+  uint32_t ph = t % SHOOTING_STAR_MS;  // a shooting star now and then
   if (ph < 700) {
-    uint32_t h = hash32(t / 11000);
+    uint32_t h = hash32(t / SHOOTING_STAR_MS);
     float p = ph / 700.0f;
     int c0 = 10 + h % 50, r0 = 2 + (h >> 8) % 6;
     for (int k = 0; k < 6; k++) {
@@ -798,7 +810,43 @@ static bool sky_night = false;
 
 static uint32_t forecast_until = 0;  // tap on the weather page: the next days, for a while
 
-static void drawWeather()
+// The time in the top right corner of the weather page, where the other pages have it. The sky matrix runs under that
+// corner, so the time sits in a dark rounded window with a thin unlit rim: the dots stop at its edge, like glass.
+// The town in the top left corner of the sky, in a window like the time's across from it.
+static void weatherTown()
+{
+  const int p = 2, th = style().font->h * p, x = SKY_X + 14, y = 10;
+  String town = WeatherTown(170, p);
+  if (!town.length()) return;
+  const int tw = textWidth(town.c_str(), p), bx = x - 10, by = y - 7, bw = tw + 20, bh = th + 14;
+  rect(bx + 1, by, bw - 2, bh, GHOST);  // rim, corners cut
+  rect(bx, by + 1, bw, bh - 2, GHOST);
+  rect(bx + 2, by + 1, bw - 4, bh - 2, BG);
+  rect(bx + 1, by + 2, bw - 2, bh - 4, BG);
+  text(town.c_str(), x, y, p, DIM_INK);
+}
+
+// Under the time: the pressure and its 3-hour trend arrow, right aligned with it.
+static void weatherClock(const String &t, const WeatherNow &w)
+{
+  const int p = 2, tw = textWidth(t.c_str(), p), th = style().font->h * p, y = 10, right = W - 14;
+  String pr = Weather_PressureText(w);
+  const int pw = pr.length() ? textWidth(pr.c_str(), p) + 2 * p + PRESSURE_ARROW_W * p : 0;
+  const int cw = max(tw, pw), gap = 6;
+  const int bx = right - cw - 10, by = y - 7, bw = cw + 20, bh = th + 14 + (pw ? th + gap : 0);
+  rect(bx + 1, by, bw - 2, bh, GHOST);  // rim, corners cut
+  rect(bx, by + 1, bw, bh - 2, GHOST);
+  rect(bx + 2, by + 1, bw - 4, bh - 2, BG);
+  rect(bx + 1, by + 2, bw - 2, bh - 4, BG);
+  text(t.c_str(), right - tw, y, p, LIT_INK);
+  if (pw) {
+    const int py = y + th + gap;
+    text(pr.c_str(), right - pw, py, p, DIM_INK);
+    PressureArrow(w.trend, right - PRESSURE_ARROW_W * p, py, p, w.trend ? LIT : DIM);
+  }
+}
+
+static void drawWeather(const DateTime &now)
 {
   WeatherNow w = Weather_Get();
   if (forecast_until && (int32_t)(millis() - forecast_until) < 0) {
@@ -813,6 +861,7 @@ static void drawWeather()
     f.weather = w; f.day = sky_force >= 0 ? !sky_night : w.day; f.sky = sky_force >= 0 ? (Sky)sky_force : w.valid ? w.sky : Sky::Unknown;
     f.condition = f.sky != Sky::Unknown ? Weather_SkyName(f.sky) : L("WAIT", "BEKLE");
     for (int i = 0; i < 3; i++) f.days[i] = weekdayName(w.next[i].weekday);
+    f.time = hhmm(now);
     WeatherFaces_Draw(f);
     return;
   }
@@ -830,6 +879,10 @@ static void drawWeather()
   rect(dx, 20, 18, 18, HALO);
   rect(dx + 2, 22, 14, 14, LIT);
   rect(dx + 6, 26, 6, 6, BG);
+  if (w.valid && settings::unitFlipSec() > 0) {  // the unit switches by itself: say which one this is, under the ring
+    const char *u = w.fahr ? "F" : "C";
+    text(u, dx + 9 - textWidth(u, 3) / 2, 46, 3, LIT_INK);
+  }
 
   Sky s = sky_force >= 0 ? (Sky)sky_force : w.valid ? w.sky : Sky::Unknown;
   bool day = sky_force >= 0 ? !sky_night : w.day;
@@ -845,7 +898,7 @@ static void drawWeather()
   } else {
     // long name ("PARTLY CLOUDY") takes the line; humidity and wind go under it
     text(cond, 20, 126, 2, LIT_INK);
-    if (w.valid) text((hum + "  " + String(w.wind) + (settings::fahrenheit() ? " MPH" : L(" KM/H", " KM/SA"))).c_str(), 20, 150, 2, DIM_INK);
+    if (w.valid) text((hum + "  " + String(w.wind) + (w.fahr ? " MPH" : L(" KM/H", " KM/SA"))).c_str(), 20, 150, 2, DIM_INK);
   }
 
   drawSky(s, day);
@@ -858,6 +911,8 @@ static void drawWeather()
     text(weekdayName(d.weekday), x + 26, 148, 2, DIM_INK);
     text((String(d.t_max) + "°").c_str(), x + 72, 148, 2, LIT_INK);
   }
+  weatherTown();
+  weatherClock(hhmm(now), w);  // last: on top of the sky
 }
 
 static const int8_t COUNT_STEPS[] = { -1, 1, 5, 10 };
@@ -967,31 +1022,35 @@ void Gadget_Begin(uint16_t *canvas, I2cMasterBus *bus, void (*amp)(bool))
   Motion_Begin(bus);
 }
 
-// Pages the auto page setting turns through: the ones that only show something.
-static bool ambient(Mode m)
+// Pages the auto page setting turns through: the ones ticked on the settings page ("auto="), the radio only while
+// it plays.
+static bool autoTurns(int i)
 {
-  return m == Mode::Clock || m == Mode::Weather || m == Mode::Aquarium || m == Mode::Snow || m == Mode::Fire ||
-         m == Mode::Sea || m == Mode::Wave || m == Mode::Lava;
+  const PageInfo &p = PAGES[i];
+  if (!pageInRing(i) || !settings::pageAuto(p.key)) return false;
+  return p.mode != Mode::Radio || Radio_State() == RadioState::Playing;
 }
 
 static uint32_t last_touch_ms = 0, last_cycle_ms = 0;
+static bool night_in = false;  // inside the night dim window (dimTick); auto page rests then
 
 static void autoPage()
 {
-  int minutes = SettingsUi_CycleMin();
-  if (!minutes || ringing || !ambient(state.mode)) return;
-  uint32_t per = minutes * 60000UL;
-  if (millis() - last_touch_ms < per || millis() - last_cycle_ms < per) return;
-  last_cycle_ms = millis();
-  int idx = 0;
+  int secs = SettingsUi_CycleSec();
+  if (!secs || ringing || night_in) return;
+  int idx = -1;
   for (int i = 0; i < PAGE_COUNT; i++) {
     if (PAGES[i].mode == state.mode) idx = i;
   }
+  if (idx < 0 || !autoTurns(idx)) return;  // only from a page of the list: never out of a timer, a game or settings
+  uint32_t per = secs * 1000UL;
+  if (millis() - last_touch_ms < per || millis() - last_cycle_ms < per) return;
+  last_cycle_ms = millis();
   for (int k = 1; k < PAGE_COUNT; k++) {
     int j = (idx + k) % PAGE_COUNT;
-    Mode m = PAGES[j].mode;
-    if (ambient(m) && pageInRing(j)) {
-      state.mode = m;
+    if (autoTurns(j)) {
+      board().pageTransition(settings::autoFx());
+      state.mode = PAGES[j].mode;
       state.dirty = true;
       return;
     }
@@ -1027,7 +1086,6 @@ static void hintTick()
 #define LOW_BATT_PCT 20
 #define LOW_BATT_DIM_PCT 20
 #define LOW_BATT_PROMPT_MS 8000
-static bool night_in = false;     // inside the night window (edge detection: dim once per window)
 static bool lowbatt_armed = true; // ask again only after a charge
 static bool lowbatt_dim = false;  // the user said yes: stay dim until charging
 
@@ -1113,7 +1171,7 @@ void Gadget_Render(const DateTime &now)
   switch (state.mode) {
     case Mode::Clock: drawClock(now); break;
     case Mode::Radio: drawRadio(now); break;
-    case Mode::Weather: drawWeather(); break;
+    case Mode::Weather: drawWeather(now); break;
     case Mode::Timer: drawTimer(); break;
     case Mode::Aquarium: {
       WeatherNow w = Weather_Get();
@@ -1190,6 +1248,7 @@ static void goPage(int dir)
     idx = (idx + dir + PAGE_COUNT) % PAGE_COUNT;
   } while (!pageInRing(idx));
   Mode next = PAGES[idx].mode;
+  if (next != state.mode) board().pageTransition(dir > 0 ? PageFx::SlideNext : PageFx::SlidePrev);
   state.mode = next;
   state.mode_until_ms = 0;
   state.dirty = true;
@@ -1204,22 +1263,18 @@ static void changeVolume(int delta)
   state.dirty = true;
 }
 
+// The alarm block, right of the digits: the bell line, and the alarm time under it.
+static bool onBell(int x, int y) { return x >= 480 && y >= 80 && y < 116; }
+
+// Taps on the alarm time set it, but never switch the alarm on or off: a stray tap (or a hand on the glass) must not
+// arm a 7:30 wake-up. Holding the bell does that (Gadget_Gesture, LongPress).
 static void tapClock(int x, int y)
 {
-  if (x < 480) return;
-  if (y >= 88 && y < 116) {
-    alarm_on = !alarm_on;
-  } else if (y >= 116 && x < 553) {
-    alarm_h = (alarm_h + 1) % 24;
-    alarm_on = true;
-  } else if (y >= 116) {
-    alarm_m = (alarm_m + 5) % 60;
-    alarm_on = true;
-  } else {
-    return;
-  }
+  if (x < 480 || y < 116) return;
+  if (x < 553) alarm_h = (alarm_h + 1) % 24;
+  else alarm_m = (alarm_m + 5) % 60;
   savePrefs();
-  Radio_Beep(alarm_on ? 1046 : 523, 60);
+  Radio_Beep(alarm_on ? 1046 : 784, 40);
 }
 
 static void tapRadio(int x, int y)
@@ -1314,6 +1369,7 @@ void Gadget_Gesture(Gesture g, int x, int y)
       return;
     case Gesture::LongPress:
       if (state.mode == Mode::Clock) {
+        if (!onBell(x, y)) break;  // only a deliberate hold on the bell switches the alarm
         alarm_on = !alarm_on;
         savePrefs();
         Radio_Beep(alarm_on ? 1046 : 523, 60);
@@ -1535,6 +1591,43 @@ void Gadget_PageSetShown(int i, bool shown)
   }
   String err;
   if (!settings::apply("hide=" + list + "\n", err)) Serial.printf("settings: %s\n", err.c_str());
+  state.dirty = true;
+}
+
+static bool canAuto(const PageInfo &p) { return p.mode != Mode::Settings && p.mode != Mode::Tools && p.mode != Mode::Play; }
+
+bool Gadget_PageCanAuto(int i)
+{
+  int k = listedPage(i);
+  return k >= 0 && canAuto(PAGES[k]);
+}
+
+bool Gadget_PageAuto(int i)
+{
+  int k = listedPage(i);
+  return k >= 0 && canAuto(PAGES[k]) && settings::pageAuto(PAGES[k].key);
+}
+
+bool Gadget_PageIsRadio(int i)
+{
+  int k = listedPage(i);
+  return k >= 0 && PAGES[k].mode == Mode::Radio;
+}
+
+void Gadget_PageSetAuto(int i, bool on)
+{
+  int k = listedPage(i);
+  if (k < 0 || !canAuto(PAGES[k])) return;
+  String list;
+  for (int j = 0; j < PAGE_COUNT; j++) {
+    bool in = settings::pageAuto(PAGES[j].key);
+    if (j == k) in = on;
+    if (!in) continue;
+    if (list.length()) list += ",";
+    list += PAGES[j].key;
+  }
+  String err;
+  if (!settings::apply("auto=" + list + "\n", err)) Serial.printf("settings: %s\n", err.c_str());
   state.dirty = true;
 }
 
