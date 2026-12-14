@@ -2,6 +2,7 @@
 
 #include "Radio.h"
 #include <Audio.h>
+#include <WiFi.h>
 #include <math.h>
 
 // Waveshare ESP32-S3-Touch-LCD-3.49 audio: ES8311 DAC on the main I2C bus, I2S pins as in the vendor demo.
@@ -406,6 +407,7 @@ static void radioTask(void *)
   uint32_t last_ok_ms = 0;
   int retries = 0;
   bool amp_on = false;
+  bool wifi_awake = false;
   static int16_t beep_buf[480 * 2];
   for (;;) {
     if (cmd_pending) {
@@ -421,6 +423,12 @@ static void radioTask(void *)
       }
     }
     bool streaming = rstate == RadioState::Connecting || rstate == RadioState::Playing;
+    // Wi-Fi power save naps between beacons; with lwIP's small TCP window that leaves a stream barely enough
+    // throughput and any hiccup empties the buffer (audible freezes). Keep the radio awake only while it plays.
+    if (streaming != wifi_awake) {
+      WiFi.setSleep(!streaming);
+      wifi_awake = streaming;
+    }
     if (streaming) {
       applyVolume();
       audio->loop();
@@ -432,6 +440,7 @@ static void radioTask(void *)
         last_sound_ms = millis();
         retries = 0;
       } else if (millis() - last_ok_ms > STALL_RECONNECT_MS) {
+        Serial.printf("radio: no audio for %u ms, reconnecting (try %d)\n", (unsigned)(millis() - last_ok_ms), retries + 1);
         if (retries++ < MAX_RETRIES) {
           last_ok_ms = millis();
           connect(station);
@@ -475,6 +484,10 @@ void Radio_Begin(I2cMasterBus *i2c, void (*amp_fn)(bool))
     if (m.e == Audio::evt_log && m.msg) Serial.printf("radio: %s\n", m.msg);
 #if CORE_DEBUG_LEVEL >= 3
     if (m.e == Audio::evt_info && m.msg) Serial.printf("radio: %s\n", m.msg);
+#else
+    // dropouts and reconnects always reach the log, so a freeze can be matched to a cause
+    if (m.e == Audio::evt_info && m.msg && (strstr(m.msg, "slow stream") || strstr(m.msg, "Stream lost") || strstr(m.msg, "reconnecting")))
+      Serial.printf("radio: %s\n", m.msg);
 #endif
     if (m.e == Audio::evt_streamtitle && m.msg) {
       xSemaphoreTake(title_mx, portMAX_DELAY);
