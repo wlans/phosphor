@@ -21,7 +21,7 @@ using namespace vfd;
 // Items and texts
 // ---------------------------------------------------------------------------------------------------------------------
 
-enum Item : uint8_t { THEME, CLOCK, UNITS, UFLIP, LANG, BRIGHT, CITY, CYCLE, AUTOPG, PAGEFX, HOLIDAYS, NIGHT, PAGES, HELP, WIFI, ABOUT, ITEM_COUNT };
+enum Item : uint8_t { THEME, CLOCK, UNITS, UFLIP, LANG, BRIGHT, REFRESH, CITY, CYCLE, AUTOPG, PAGEFX, HOLIDAYS, NIGHT, PAGES, HELP, WIFI, ABOUT, ITEM_COUNT };
 
 struct ItemText {
   const char *en, *tr;            // in the list
@@ -35,6 +35,7 @@ static const ItemText ITEMS[ITEM_COUNT] = {
   { "°C/°F SWITCH", "°C/°F GEÇİŞ", "WEATHER UNITS TAKE TURNS", "HAVA BİRİMLERİ SIRAYLA" },
   { "LANGUAGE", "DİL", "TEXT ON SCREEN", "EKRANDAKİ YAZILAR" },
   { "BRIGHTNESS", "PARLAKLIK", "SCREEN LIGHT", "EKRAN IŞIĞI" },
+  { "RADIO MOTION", "RADYO HAREKET", "INCREASING REDUCES AUDIO JITTER", "ARTIRMAK SES TAKILMASINI AZALTIR" },
   { "CITY", "ŞEHİR", "WEATHER AND TIME ZONE", "HAVA DURUMU VE SAAT DİLİMİ" },
   { "AUTO PAGE", "OTO SAYFA", "CHOSEN PAGES TURN BY THEMSELVES", "SEÇİLEN SAYFALAR SIRAYLA GELİR" },
   { "AUTO PAGES", "OTO SAYFALAR", "TAP THE NAME: IN OR OUT", "İSME DOKUN: EKLE YA DA ÇIKAR" },
@@ -125,6 +126,7 @@ static constexpr int CITY_COUNT = sizeof(CITIES) / sizeof(CITIES[0]);
 
 static const uint16_t CYCLES[] = { 0, 15, 30, 60, 300, 900 };  // auto page, seconds
 static const uint8_t FLIPS[] = { 0, 5, 10, 30, 60 };  // °C/°F switch, seconds (the web page takes any 0-3600)
+static constexpr int RADIO_MS_MIN = 50, RADIO_MS_MAX = 250, RADIO_MS_STEP = 10;  // radio page redraw interval, ms
 
 // ---------------------------------------------------------------------------------------------------------------------
 // State
@@ -137,6 +139,7 @@ static int help_page = 0;
 static int page_sel = 1;  // PAGES item: the page the arrows picked (index in Gadget_Page*, 0 = the clock)
 static int auto_sel = 0;  // AUTO PAGES item: the same, for the auto page list
 static int cycle_sec = -1;  // -1 = not read yet
+static int radio_ms = -1;   // radio page redraw interval, -1 = not read yet
 static int xmas = -1;       // holidays: 0 = by the date, 1 = always, 2 = never; -1 = not read yet
 
 static int city_idx = -1;          // city picked from the list, -1 = the saved one
@@ -171,6 +174,15 @@ int SettingsUi_CycleSec()
     }
   }
   return cycle_sec;
+}
+
+int SettingsUi_RadioMs()
+{
+  if (radio_ms < 0) {
+    openPrefs();
+    radio_ms = constrain((int)prefs.getUChar("radio_ms", RADIO_MS_MIN), RADIO_MS_MIN, RADIO_MS_MAX);
+  }
+  return radio_ms;
 }
 
 static int xmasMode()
@@ -331,6 +343,11 @@ static void change(int dir)
       board().setBrightness(constrain(to, 5, 100), false);  // the panel shows the level; no overlay
       break;
     }
+    case REFRESH:
+      radio_ms = constrain(SettingsUi_RadioMs() + dir * RADIO_MS_STEP, RADIO_MS_MIN, RADIO_MS_MAX);
+      openPrefs();
+      prefs.putUChar("radio_ms", radio_ms);
+      break;
     case CITY:
       if (city_idx < 0) city_idx = nearestCity();
       city_idx = (city_idx + dir + CITY_COUNT) % CITY_COUNT;
@@ -449,6 +466,7 @@ static void drawValue()
       value = b < 0 ? String("-") : String(b) + "%";
       break;
     }
+    case REFRESH: value = String(SettingsUi_RadioMs()) + " MS"; break;
     case CITY:
       value = city_idx >= 0 ? CITIES[city_idx].name : settings::city().c_str();
       if (look == Look::Running) note = L("LOOKING UP...", "ARANIYOR...");
@@ -513,6 +531,12 @@ static void drawValue()
     int b = board().brightness(), x0 = (PX0 + PX1) / 2 - 119;
     for (int i = 0; i < 20; i++) {
       bool on = b >= (i + 1) * 5;
+      rect(x0 + i * 12, 120, 8, 14, on ? LIT : GHOST);
+    }
+  } else if (sel == REFRESH) {  // same bar as the brightness: empty = shortest time between frames (smoothest), full = longest
+    int x0 = (PX0 + PX1) / 2 - 119;
+    for (int i = 0; i < 20; i++) {
+      bool on = SettingsUi_RadioMs() >= RADIO_MS_MIN + (i + 1) * RADIO_MS_STEP;
       rect(x0 + i * 12, 120, 8, 14, on ? LIT : GHOST);
     }
   } else if (note.length()) {
